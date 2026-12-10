@@ -288,12 +288,39 @@ local function testIdleReconcileAndContract()
     print("REGRESSION_IDLE_RECONCILE_AND_CONTRACT: PASS")
 end
 
+-- 5. No module-level HMAC key cache retained in heap, and clean repeated init/stop lifecycle
+local function testNoSensitiveHmacCacheAndReload()
+    local f = assert(io.open(pluginPath, "rb"))
+    local src = f:read("*a")
+    f:close()
+    assert(not src:find("hmacPadCache", 1, true), "unexpected module-level hmacPadCache retaining key material")
+
+    local pA, pB = allocPort(), allocPort()
+    for cycle = 1, 3 do
+        local a = createStockPeer({
+            config = {
+                MODE = "auto", DEVICE_ID = DESKTOP_ID, PEER_ID = DECK_ID,
+                BIND_HOST = "127.0.0.1", BIND_PORT = pA,
+                PEER_HOST = "127.0.0.1", PEER_PORT = pB,
+                PSK_HEX = PSK_HEX, TICK_MS = 10,
+            },
+            localApps = { 440 },
+        })
+        a.fire("SLSsteam::initialized")
+        a.R.test.onPacket()
+        a.stop()
+        assert(not a.R.active, "cycle " .. cycle .. " failed to deactivate on stop")
+    end
+    print("REGRESSION_NO_HMAC_CACHE_AND_RELOAD: PASS")
+end
+
 local failures = 0
 for _, item in ipairs({
     { "REGRESSION_FFI_COEXISTENCE", testFfiCoexistence },
     { "REGRESSION_OFFLINE_THROTTLE", testOfflineThrottle },
     { "REGRESSION_LISTEN_FAILED_THROTTLE", testListenFailedThrottle },
     { "REGRESSION_IDLE_RECONCILE_AND_CONTRACT", testIdleReconcileAndContract },
+    { "REGRESSION_NO_HMAC_CACHE_AND_RELOAD", testNoSensitiveHmacCacheAndReload },
 }) do
     local ok, err = pcall(item[2])
     if not ok then
