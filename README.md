@@ -23,15 +23,15 @@ Synchronizes library metadata, not installed game files or saves.
 
 1. Generate paired owner-only (`0600`) configuration files using the standalone CLI:
    ```sh
+   mkdir -p ./pair-configs
    luajit remote_play_sync.lua --init-pair \
-     --desktop-host <DESKTOP_PRIVATE_IP> \
-     --deck-host <DECK_PRIVATE_IP> \
-     --port 47999 \
-     --out-dir ./pair-configs
+     --out-a ./pair-configs/desktop.conf --host-a <DESKTOP_PRIVATE_IP> \
+     --out-b ./pair-configs/deck.conf --host-b <DECK_PRIVATE_IP> \
+     --port 47999
    ```
    Validate a config file at any time with:
    ```sh
-   luajit remote_play_sync.lua --validate-config ~/.config/SLSsteam/remote_play_sync.conf
+   luajit remote_play_sync.lua --validate-config --config ~/.config/SLSsteam/remote_play_sync.conf
    ```
 2. Install the matching config (`0600`) and plugin (`0700`, atomic rename) on each device:
    ```sh
