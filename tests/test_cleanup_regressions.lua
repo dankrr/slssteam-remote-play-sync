@@ -308,8 +308,9 @@ local function testNoSensitiveHmacCacheAndReload()
         })
         a.fire("SLSsteam::initialized")
         a.R.test.onPacket()
-        a.stop()
-        assert(not a.R.active, "cycle " .. cycle .. " failed to deactivate on stop")
+        a.fire("SLSsteam::luaReload")
+        assert(not a.R.active, "cycle " .. cycle .. " failed to deactivate on luaReload")
+        assert(a.R._stopActiveBackend == nil, "cycle " .. cycle .. " leaked stop hook")
     end
     print("REGRESSION_NO_HMAC_CACHE_AND_RELOAD: PASS")
 end

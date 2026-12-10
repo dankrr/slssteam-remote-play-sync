@@ -146,38 +146,26 @@ local function sha256(message)
         .. u32be(h4) .. u32be(h5) .. u32be(h6) .. u32be(h7)
 end
 
-local hmacPadCache, hmacPadCacheCount = {}, 0
-
 local function hmacSha256(key, message)
     if not okBit or type(key) ~= "string" or type(message) ~= "string" then
         return nil
     end
-    local pads = hmacPadCache[key]
-    if not pads then
-        local norm = key
-        if #norm > 64 then
-            norm = sha256(norm)
-            if not norm then return nil end
-        end
-        if #norm < 64 then
-            norm = norm .. string.rep("\0", 64 - #norm)
-        end
-        local ipadBytes, opadBytes = {}, {}
-        for i = 1, 64 do
-            local kb = norm:byte(i)
-            ipadBytes[i] = string.char(bit.bxor(kb, 0x36))
-            opadBytes[i] = string.char(bit.bxor(kb, 0x5c))
-        end
-        pads = { ipad = table.concat(ipadBytes), opad = table.concat(opadBytes) }
-        if hmacPadCacheCount >= 32 then
-            hmacPadCache, hmacPadCacheCount = {}, 0
-        end
-        hmacPadCache[key] = pads
-        hmacPadCacheCount = hmacPadCacheCount + 1
+    if #key > 64 then
+        key = sha256(key)
+        if not key then return nil end
     end
-    local inner = sha256(pads.ipad .. message)
+    if #key < 64 then
+        key = key .. string.rep("\0", 64 - #key)
+    end
+    local ipadBytes, opadBytes = {}, {}
+    for i = 1, 64 do
+        local kb = key:byte(i)
+        ipadBytes[i] = string.char(bit.bxor(kb, 0x36))
+        opadBytes[i] = string.char(bit.bxor(kb, 0x5c))
+    end
+    local inner = sha256(table.concat(ipadBytes) .. message)
     if not inner then return nil end
-    return sha256(pads.opad .. inner)
+    return sha256(table.concat(opadBytes) .. inner)
 end
 
 local function secureEqual(left, right)
