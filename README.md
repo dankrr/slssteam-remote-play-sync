@@ -61,6 +61,7 @@ Run the offline and loopback regression suites with LuaJIT:
 tmp=$(mktemp -d)
 luajit tests/test_remote_play_sync_comprehensive.lua remote_play_sync.lua "$tmp"
 luajit tests/test_cleanup_regressions.lua remote_play_sync.lua "$tmp"
+luajit tests/test_manifest_discovery.lua remote_play_sync.lua "$tmp"
 rm -rf -- "$tmp"
 ```
 

@@ -335,12 +335,13 @@ local function statSignature(path)
     end
     local mask = bit.bor(STATX_MTIME, STATX_INO, STATX_SIZE)
     if ffi.C.statx(AT_FDCWD, path, 0, mask, ffi.cast("void *", sharedStatx)) ~= 0 then
+        if ffi.errno() == 2 then return false end -- ENOENT is cacheable
         return nil
     end
     return string.format(
         "%s:%s:%s:%s",
-        tostring(tonumber(sharedStatx[0].stx_ino)),
-        tostring(tonumber(sharedStatx[0].stx_size)),
+        tostring(sharedStatx[0].stx_ino),
+        tostring(sharedStatx[0].stx_size),
         tostring(tonumber(sharedStatx[0].stx_mtime.tv_sec)),
         tostring(tonumber(sharedStatx[0].stx_mtime.tv_nsec))
     )
@@ -2462,7 +2463,6 @@ local backend = nil
 local backendKind = "none"
 local sourceCache, sourceJob, nextScan = nil, nil, 0
 local lastLibraryPath, lastLibrarySig, lastJobs = nil, nil, nil
-local manifestEntryCache = {}
 
 local function refreshStockLocalConfigCache()
     if not SLS or not SLS.config then return {} end
@@ -2535,12 +2535,11 @@ local function advanceSource(now)
         local libPath = root .. "/steamapps/libraryfolders.vdf"
         local libSig = statSignature(libPath)
         local jobs = nil
-        if libSig and libSig == lastLibrarySig and libPath == lastLibraryPath and lastJobs and sourceCache ~= nil then
+        if libSig and libSig == lastLibrarySig and libPath == lastLibraryPath and lastJobs and R.sourceAvailable then
             local anyManifestChanged = false
             for _, job in ipairs(lastJobs) do
                 local sig = statSignature(job.path)
-                local cached = manifestEntryCache[job.path]
-                if not cached or cached.sig ~= sig then
+                if sig == nil or job.sig ~= sig then
                     anyManifestChanged = true
                     break
                 end
@@ -2611,47 +2610,32 @@ local function advanceSource(now)
         end
         sourceJob.index = sourceJob.index + 1
         local sig = statSignature(job.path)
-        local cached = manifestEntryCache[job.path]
-        if cached and cached.sig == sig and sig ~= nil then
-            if cached.entry then
-                local prior = sourceJob.entries[job.id]
-                if not prior or cached.entry.name < prior.name then
-                    sourceJob.entries[job.id] = cached.entry
-                end
-            end
-        else
+        if sig == nil or sig ~= job.sig then
             local text, reason = readBounded(job.path, 65536)
-            if text then
-                local parsedEntry = nil
-                local manifest = parseVdf(text)
-                local app = manifest and manifest.AppState
-                local flags = app and tonumber(app.StateFlags)
-                if app and tonumber(app.appid) == job.id and flags and flags == math.floor(flags)
-                    and sanitizeTitle(app.name) then
-                    if math.floor(flags / 4) % 2 == 1 then
-                        parsedEntry = {
-                            appid = job.id,
-                            name = app.name,
-                            installed = true,
-                            ownership = "unknown",
-                            streamable = "unknown",
-                        }
-                        local prior = sourceJob.entries[job.id]
-                        if not prior or parsedEntry.name < prior.name then
-                            sourceJob.entries[job.id] = parsedEntry
-                        end
-                    end
-                end
-                if sig then
-                    manifestEntryCache[job.path] = { sig = sig, entry = parsedEntry }
-                end
-            elseif reason ~= "missing" then
+            if not text and reason ~= "missing" then
                 sourceJob = nil
                 R.sourceAvailable = false
                 R.sourceReason = "manifest-unreadable"
                 return
-            else
-                manifestEntryCache[job.path] = nil
+            end
+            job.sig, job.entry = sig, nil
+            if text then
+                local manifest = parseVdf(text)
+                local app = manifest and manifest.AppState
+                local flags = type(app) == "table" and tonumber(app.StateFlags)
+                if flags and tonumber(app.appid) == job.id and flags == math.floor(flags)
+                    and math.floor(flags / 4) % 2 == 1 and sanitizeTitle(app.name) then
+                    job.entry = {
+                        appid = job.id, name = app.name, installed = true,
+                        ownership = "unknown", streamable = "unknown",
+                    }
+                end
+            end
+        end
+        if job.entry then
+            local prior = sourceJob.entries[job.id]
+            if not prior or job.entry.name < prior.name then
+                sourceJob.entries[job.id] = job.entry
             end
         end
     end

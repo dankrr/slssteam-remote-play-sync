@@ -183,66 +183,22 @@ end
 
 -- 2. Offline peer throttling: stepOpportunistic(false) must honor tickMs even when pendingSnapshot exists while disconnected
 local function testOfflineThrottle()
-    local pBind = allocPort()
-    local pDead = allocPort()
     local peer = createStockPeer({
         config = {
-            MODE = "auto",
-            DEVICE_ID = DESKTOP_ID,
-            PEER_ID = DECK_ID,
-            BIND_HOST = "127.0.0.1",
-            BIND_PORT = pBind,
-            PEER_HOST = "127.0.0.1",
-            PEER_PORT = pDead,
-            PSK_HEX = PSK_HEX,
-            TICK_MS = 500,
+            MODE = "listen", DEVICE_ID = DESKTOP_ID, PEER_ID = DECK_ID, PSK_HEX = PSK_HEX,
+            HOST = "127.0.0.1", PORT = allocPort(), TICK_MS = 500,
         },
     })
     peer.fire("SLSsteam::initialized")
-    peer.R.test.publish(true) -- queues pendingSnapshot while offline
-    -- First immediate step after publish runs once; subsequent rapid calls within 500ms must be throttled
-    peer.R.test.onPacket()
-    local startCount = 0
-    local origAdvance = peer.R.test.advanceSource
-    local calls = 0
-    local origStep = peer.R._currentBackend.stepOpportunistic
-    -- Wrap backend.capabilities/now behavior indirectly by measuring elapsed CPU/publish or wrapping now/tick:
-    -- Better: measure how many times SLS.config:getAdditionalApps or source discovery is entered, OR time 20 calls.
-    -- Even cleaner: hook env.SLS.config.getIntList? No, tick() calls advanceSource() -> publish() only on 5s.
-    -- Hook R.test.backend.stepOpportunistic? Wait: test directly checks R.snapshotsPublished after publish(false) & timing
-    -- Actually wrap os/debug? No: check if tickMs throttle runs by setting TICK_MS=500 and calling onPacket() 5000 times:
-    -- If throttled, 5000 calls take < 5ms; if unthrottled (running poll/connect/statx every call), 5000 calls hit sockets/syscalls.
-    -- Better deterministic check: inspect whether R._currentBackend.stepOpportunistic skips tick() via wrapping R.test.advanceSource?
-    -- advanceSource is an upvalue in createPeerBackend, so check connect() retries or time/fd!
-    -- Wait: let's inject a counter via debug.sethook on tick() or test via debug.getupvalue in test mode!
-    local tickFn
-    local _, upv = debug.getupvalue(peer.R._currentBackend.stepOpportunistic, 7)
-    for i = 1, 15 do
-        local name, val = debug.getupvalue(peer.R._currentBackend.stepOpportunistic, i)
-        if name == "tick" and type(val) == "function" then
-            tickFn = val
-            break
-        end
-    end
-    assert(tickFn, "expected tick upvalue")
-    local tickCalls = 0
-    local wrapped = function()
-        tickCalls = tickCalls + 1
-        return tickFn()
-    end
-    for i = 1, 15 do
-        local name = debug.getupvalue(peer.R._currentBackend.stepOpportunistic, i)
-        if name == "tick" then
-            debug.setupvalue(peer.R._currentBackend.stepOpportunistic, i, wrapped)
-            break
-        end
-    end
-
-    for _ = 1, 20 do
-        peer.R.test.onPacket()
-    end
+    peer.R.test.publish(true)
+    local expired = {deviceAvailable = true, observedAt = -1000000}
+    peer.R.remoteLibraries[DECK_ID] = expired
+    peer.R._currentBackend.stepOpportunistic(true)
+    assert(not expired.deviceAvailable, "full tick must expire a stale peer")
+    expired.deviceAvailable = true
+    for _ = 1, 20 do peer.R.test.onPacket() end
+    assert(expired.deviceAvailable, "immediate offline callbacks should be throttled")
     peer.stop()
-    assert(tickCalls <= 1, "expected offline pendingSnapshot to remain throttled (tickCalls=" .. tostring(tickCalls) .. ")")
     print("REGRESSION_OFFLINE_THROTTLE: PASS")
 end
 
