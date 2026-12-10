@@ -146,26 +146,38 @@ local function sha256(message)
         .. u32be(h4) .. u32be(h5) .. u32be(h6) .. u32be(h7)
 end
 
+local hmacPadCache, hmacPadCacheCount = {}, 0
+
 local function hmacSha256(key, message)
     if not okBit or type(key) ~= "string" or type(message) ~= "string" then
         return nil
     end
-    if #key > 64 then
-        key = sha256(key)
-        if not key then return nil end
+    local pads = hmacPadCache[key]
+    if not pads then
+        local norm = key
+        if #norm > 64 then
+            norm = sha256(norm)
+            if not norm then return nil end
+        end
+        if #norm < 64 then
+            norm = norm .. string.rep("\0", 64 - #norm)
+        end
+        local ipadBytes, opadBytes = {}, {}
+        for i = 1, 64 do
+            local kb = norm:byte(i)
+            ipadBytes[i] = string.char(bit.bxor(kb, 0x36))
+            opadBytes[i] = string.char(bit.bxor(kb, 0x5c))
+        end
+        pads = { ipad = table.concat(ipadBytes), opad = table.concat(opadBytes) }
+        if hmacPadCacheCount >= 32 then
+            hmacPadCache, hmacPadCacheCount = {}, 0
+        end
+        hmacPadCache[key] = pads
+        hmacPadCacheCount = hmacPadCacheCount + 1
     end
-    if #key < 64 then
-        key = key .. string.rep("\0", 64 - #key)
-    end
-    local ipadBytes, opadBytes = {}, {}
-    for i = 1, 64 do
-        local kb = key:byte(i)
-        ipadBytes[i] = string.char(bit.bxor(kb, 0x36))
-        opadBytes[i] = string.char(bit.bxor(kb, 0x5c))
-    end
-    local inner = sha256(table.concat(ipadBytes) .. message)
+    local inner = sha256(pads.ipad .. message)
     if not inner then return nil end
-    return sha256(table.concat(opadBytes) .. inner)
+    return sha256(pads.opad .. inner)
 end
 
 local function secureEqual(left, right)
@@ -217,6 +229,11 @@ struct sls_rps_sockaddr_in {
 };
 struct sls_rps_pollfd { int32_t fd; int16_t events; int16_t revents; };
 struct sls_rps_timespec { long tv_sec; long tv_nsec; };
+struct sls_rps_statx_timestamp {
+    int64_t tv_sec;
+    uint32_t tv_nsec;
+    int32_t __reserved;
+};
 struct sls_rps_statx {
     uint32_t stx_mask;
     uint32_t stx_blksize;
@@ -230,7 +247,9 @@ struct sls_rps_statx {
     uint64_t stx_size;
     uint64_t stx_blocks;
     uint64_t stx_attributes_mask;
-    uint8_t  __tail[192];
+    uint8_t  __pad_times[48];
+    struct sls_rps_statx_timestamp stx_mtime;
+    uint8_t  __tail[128];
 };
 
 int socket(int domain, int type, int protocol);
@@ -269,8 +288,8 @@ local MSG_NOSIGNAL = 0x4000
 local EAGAIN, EINTR, ENOENT, EINPROGRESS = 11, 4, 2, 115
 local O_RDONLY, O_WRONLY, O_CREAT, O_TRUNC = 0, 1, 0x40, 0x200
 local O_NOFOLLOW, O_CLOEXEC = 0x20000, 0x80000
-local AT_EMPTY_PATH = 0x1000
-local STATX_TYPE, STATX_MODE, STATX_UID, STATX_SIZE = 0x1, 0x2, 0x8, 0x200
+local AT_FDCWD, AT_EMPTY_PATH = -100, 0x1000
+local STATX_TYPE, STATX_MODE, STATX_UID, STATX_MTIME, STATX_INO, STATX_SIZE = 0x1, 0x2, 0x8, 0x40, 0x100, 0x200
 local S_IFMT, S_IFREG = 0xf000, 0x8000
 local CLOCK_MONOTONIC, CLOCK_BOOTTIME = 1, 7
 local GRND_NONBLOCK = 1
@@ -294,13 +313,40 @@ local function randomBytes(count)
     return ffi.string(output, count)
 end
 
+local sharedTimespec = nil
+local sharedStatx = nil
+
 local function nowMs()
     if not ensureLinuxFfi() then return 0 end
-    local value = ffi.new("struct sls_rps_timespec[2]")
-    if ffi.C.clock_gettime(CLOCK_BOOTTIME, value) ~= 0 then
-        if ffi.C.clock_gettime(CLOCK_MONOTONIC, value) ~= 0 then return 0 end
+    if not sharedTimespec then
+        sharedTimespec = ffi.new("struct sls_rps_timespec[1]")
     end
-    return tonumber(value[0].tv_sec) * 1000 + math.floor(tonumber(value[0].tv_nsec) / 1000000)
+    if ffi.C.clock_gettime(CLOCK_BOOTTIME, sharedTimespec) ~= 0 then
+        if ffi.C.clock_gettime(CLOCK_MONOTONIC, sharedTimespec) ~= 0 then return 0 end
+    end
+    return tonumber(sharedTimespec[0].tv_sec) * 1000 + math.floor(tonumber(sharedTimespec[0].tv_nsec) / 1000000)
+end
+
+local function statSignature(path)
+    if not ensureLinuxFfi() or type(path) ~= "string" then return nil end
+    if not sharedStatx then
+        sharedStatx = ffi.new("struct sls_rps_statx[1]")
+    end
+    local mask = bit.bor(STATX_MTIME, STATX_INO, STATX_SIZE)
+    if ffi.C.statx(AT_FDCWD, path, 0, mask, sharedStatx) ~= 0 then
+        return nil
+    end
+    return string.format(
+        "%s:%s:%s:%s",
+        tostring(tonumber(sharedStatx[0].stx_ino)),
+        tostring(tonumber(sharedStatx[0].stx_size)),
+        tostring(tonumber(sharedStatx[0].stx_mtime.tv_sec)),
+        tostring(tonumber(sharedStatx[0].stx_mtime.tv_nsec))
+    )
+end
+
+local function defaultSteamRoot()
+    return os.getenv("SLS_RPS_STEAM_ROOT") or ((os.getenv("HOME") or "") .. "/.local/share/Steam")
 end
 
 -- ============================================================================
@@ -522,7 +568,7 @@ local function resolveSettings(explicitConfigPath)
         defaultSyncInstalled = "0"
     end
     local syncInstalled = (explicitSyncInstalled or defaultSyncInstalled) ~= "0"
-    local steamRoot = explicitSteamRoot or ((os.getenv("HOME") or "") .. "/.local/share/Steam")
+    local steamRoot = explicitSteamRoot or defaultSteamRoot()
 
     return {
         mode = mode,
@@ -1313,13 +1359,16 @@ local function createInMemoryTransportShim()
     return T
 end
 
+local cachedManagedApis = nil
 local function detectManagedApis()
+    if cachedManagedApis ~= nil then return cachedManagedApis end
     if type(SLS) ~= "table"
         or type(SLS.onTick) ~= "function"
         or type(SLS.onShutdown) ~= "function"
         or type(SLS.cancelCallback) ~= "function"
         or type(SLS.Transport) ~= "table"
         or type(SLS.RuntimeApps) ~= "table" then
+        cachedManagedApis = false
         return false
     end
     for _, name in ipairs({
@@ -1327,11 +1376,18 @@ local function detectManagedApis()
         "installAdapter", "removeAdapter", "announcePeer",
         "disconnectPeer", "deliver", "takeOutbound",
     }) do
-        if type(SLS.Transport[name]) ~= "function" then return false end
+        if type(SLS.Transport[name]) ~= "function" then
+            cachedManagedApis = false
+            return false
+        end
     end
     for _, name in ipairs({ "open", "close", "replace" }) do
-        if type(SLS.RuntimeApps[name]) ~= "function" then return false end
+        if type(SLS.RuntimeApps[name]) ~= "function" then
+            cachedManagedApis = false
+            return false
+        end
     end
+    cachedManagedApis = true
     return true
 end
 
@@ -1413,8 +1469,10 @@ local function createPeerBackend(options)
     local lastHeartbeat = 0
     local lastOpportunisticStepAt = 0
     local receiveBuffer = ffi.new("uint8_t[65536]")
+    local sharedPollFd = ffi.new("struct sls_rps_pollfd[1]")
+    local sharedSockErr = ffi.new("int[1]")
+    local sharedSockLen = ffi.new("uint32_t[1]", 4)
 
-    R.threadId = threadId
     evidence("loaded tid=" .. threadId() .. " tier=" .. tier .. " device=" .. deviceId)
 
     local function sockaddr(address, addressPort)
@@ -1732,7 +1790,6 @@ local function createPeerBackend(options)
             local pointer = ffi.cast("const uint8_t*", first) + conn.writeOffset - 1
             local count = tonumber(ffi.C.send(conn.fd, pointer, requested, MSG_NOSIGNAL))
             if count and count > 0 then
-                if count < requested then R.partialWrites = (R.partialWrites or 0) + 1 end
                 conn.writeOffset = conn.writeOffset + count
                 conn.writeBytes = conn.writeBytes - count
                 budget = budget - count
@@ -1775,18 +1832,16 @@ local function createPeerBackend(options)
             return
         end
         local deadFlags = bit.bor(POLLRDHUP, POLLHUP, POLLERR, POLLNVAL)
-        local pfd = ffi.new("struct sls_rps_pollfd[1]")
         for _ = 1, 8 do
             local fd = ffi.C.accept4(listener, nil, nil, bit.bor(SOCK_NONBLOCK, SOCK_CLOEXEC))
             if fd < 0 then break end
-            pfd[0].fd = fd
-            pfd[0].events = bit.bor(POLLIN, POLLRDHUP)
-            pfd[0].revents = 0
+            sharedPollFd[0].fd = fd
+            sharedPollFd[0].events = bit.bor(POLLIN, POLLRDHUP)
+            sharedPollFd[0].revents = 0
             -- Any socket still in the listen backlog cannot have received ServerHello yet,
             -- so if the client already sent FIN/RST (CLOSE-WAIT), drain and discard immediately.
-            if ffi.C.poll(pfd, 1, 0) > 0 and bit.band(pfd[0].revents, deadFlags) ~= 0 then
+            if ffi.C.poll(sharedPollFd, 1, 0) > 0 and bit.band(sharedPollFd[0].revents, deadFlags) ~= 0 then
                 closeFd(fd)
-                R.staleBacklogDrained = (R.staleBacklogDrained or 0) + 1
             else
                 if not connection then
                     connection = makeConnection(fd, "server", "wait-hello")
@@ -1824,14 +1879,14 @@ local function createPeerBackend(options)
 
     local function finishConnect(conn)
         if conn.state ~= "connecting" then return true end
-        local descriptor = ffi.new("struct sls_rps_pollfd[1]")
-        descriptor[0].fd = conn.fd
-        descriptor[0].events = POLLOUT
-        if ffi.C.poll(descriptor, 1, 0) <= 0 then return true end
-        local errorValue = ffi.new("int[1]")
-        local errorLength = ffi.new("uint32_t[1]", 4)
-        if ffi.C.getsockopt(conn.fd, SOL_SOCKET, SO_ERROR, errorValue, errorLength) ~= 0
-            or errorValue[0] ~= 0 then
+        sharedPollFd[0].fd = conn.fd
+        sharedPollFd[0].events = POLLOUT
+        sharedPollFd[0].revents = 0
+        if ffi.C.poll(sharedPollFd, 1, 0) <= 0 then return true end
+        sharedSockErr[0] = 0
+        sharedSockLen[0] = 4
+        if ffi.C.getsockopt(conn.fd, SOL_SOCKET, SO_ERROR, sharedSockErr, sharedSockLen) ~= 0
+            or sharedSockErr[0] ~= 0 then
             return false
         end
         return sendHello(conn)
@@ -2014,10 +2069,6 @@ local function createPeerBackend(options)
         return true
     end
 
-    function backend.invalidate()
-        pendingSnapshot = nil
-    end
-
     function backend.publish(generation, appIds, titles, tombstones, installedEntries, _force)
         local flags = 1
         if settings.syncInstalled and installedEntries then flags = bit.bor(flags, 2) end
@@ -2046,7 +2097,6 @@ local function createPeerBackend(options)
         local remoteAppSet = normalizedSet(snapshot.appIds)
         R.remoteAdditionalApps[snapshot.origin] = remoteAppSet
         R.remoteTombstones[snapshot.origin] = snapshot.tombstones or {}
-        R.remoteTitles[snapshot.origin] = snapshot.titles or {}
         R.remoteLibraries[snapshot.origin] = {
             session = snapshot.session,
             generation = snapshot.generation,
@@ -2275,7 +2325,7 @@ local function createPeerBackend(options)
         local currentTime = nowMs()
         local busy = (connection and connection.state ~= "established")
             or inboundCandidate ~= nil
-            or pendingSnapshot ~= nil
+            or (pendingSnapshot ~= nil and connection ~= nil and connection.state == "established")
         if not forceStep and not busy and (currentTime - lastOpportunisticStepAt) < settings.tickMs then
             return
         end
@@ -2363,15 +2413,12 @@ end
 -- ============================================================================
 
 R.generation = R.generation or 0
-R.localKey = R.localKey
 R.localApps = R.localApps or {}
-R.localEntries = R.localEntries or {}
 R.tombstones = R.tombstones or {}
 R.tombstoneOrder = R.tombstoneOrder or {}
 R.remoteLibraries = R.remoteLibraries or {}
 R.remoteAdditionalApps = R.remoteAdditionalApps or {}
 R.remoteTombstones = R.remoteTombstones or {}
-R.remoteTitles = R.remoteTitles or {}
 R.peers = R.peers or {}
 R.retiredSessions = R.retiredSessions or {}
 R.snapshotsPublished = R.snapshotsPublished or 0
@@ -2388,6 +2435,8 @@ R.active = false
 local backend = nil
 local backendKind = "none"
 local sourceCache, sourceJob, nextScan = nil, nil, 0
+local lastLibraryPath, lastLibrarySig, lastJobs = nil, nil, nil
+local manifestEntryCache = {}
 
 local function refreshStockLocalConfigCache()
     if not SLS or not SLS.config then return {} end
@@ -2454,49 +2503,72 @@ local publish
 
 local function advanceSource(now)
     if REMOTE_PLAY_SYNC_TEST_MODE and type(REMOTE_PLAY_SYNC_SOURCE) == "function" then return end
-    local root = (backend and backend.settings and backend.settings.steamRoot)
-        or os.getenv("SLS_RPS_STEAM_ROOT")
-        or ((os.getenv("HOME") or "") .. "/.local/share/Steam")
+    local root = (backend and backend.settings and backend.settings.steamRoot) or defaultSteamRoot()
     if not sourceJob and now >= nextScan then
         nextScan = now + 5000
-        local text = readBounded(root .. "/steamapps/libraryfolders.vdf", 2 * 1024 * 1024)
-        local value = parseVdf(text)
-        local folders = value and value.libraryfolders
-        if type(folders) ~= "table" then
-            sourceCache = {}
-            R.sourceAvailable = false
-            R.sourceReason = "libraryfolders-unavailable"
-            return
-        end
-        local jobs, folderCount = {}, 0
-        for index, folder in pairs(folders) do
-            if type(index) == "string" and index:match("^%d+$") then
-                folderCount = folderCount + 1
-                if folderCount > 32 or type(folder) ~= "table"
-                    or type(folder.path) ~= "string"
-                    or folder.path:sub(1, 1) ~= "/"
-                    or folder.path:find("%z") then
-                    sourceCache = {}
-                    R.sourceAvailable = false
-                    R.sourceReason = "libraryfolders-unsupported"
-                    return
+        local libPath = root .. "/steamapps/libraryfolders.vdf"
+        local libSig = statSignature(libPath)
+        local jobs = nil
+        if libSig and libSig == lastLibrarySig and libPath == lastLibraryPath and lastJobs and sourceCache ~= nil then
+            local anyManifestChanged = false
+            for _, job in ipairs(lastJobs) do
+                local sig = statSignature(job.path)
+                local cached = manifestEntryCache[job.path]
+                if not cached or cached.sig ~= sig then
+                    anyManifestChanged = true
+                    break
                 end
-                if type(folder.apps) == "table" then
-                    for id in pairs(folder.apps) do
-                        local numId = type(id) == "string" and id:match("^%d+$") and tonumber(id) or nil
-                        if not numId or not validInteger(numId) or numId > 0xffffffff or #jobs >= MAX_APPS then
-                            sourceCache = {}
-                            R.sourceAvailable = false
-                            R.sourceReason = "manifest-limit"
-                            return
+            end
+            if not anyManifestChanged then
+                return
+            end
+            jobs = lastJobs
+        end
+        if not jobs then
+            local text = readBounded(libPath, 2 * 1024 * 1024)
+            local value = parseVdf(text)
+            local folders = value and value.libraryfolders
+            if type(folders) ~= "table" then
+                sourceCache = {}
+                lastLibraryPath, lastLibrarySig, lastJobs = nil, nil, nil
+                R.sourceAvailable = false
+                R.sourceReason = "libraryfolders-unavailable"
+                return
+            end
+            jobs = {}
+            local folderCount = 0
+            for index, folder in pairs(folders) do
+                if type(index) == "string" and index:match("^%d+$") then
+                    folderCount = folderCount + 1
+                    if folderCount > 32 or type(folder) ~= "table"
+                        or type(folder.path) ~= "string"
+                        or folder.path:sub(1, 1) ~= "/"
+                        or folder.path:find("%z") then
+                        sourceCache = {}
+                        lastLibraryPath, lastLibrarySig, lastJobs = nil, nil, nil
+                        R.sourceAvailable = false
+                        R.sourceReason = "libraryfolders-unsupported"
+                        return
+                    end
+                    if type(folder.apps) == "table" then
+                        for id in pairs(folder.apps) do
+                            local numId = type(id) == "string" and id:match("^%d+$") and tonumber(id) or nil
+                            if not numId or not validInteger(numId) or numId > 0xffffffff or #jobs >= MAX_APPS then
+                                sourceCache = {}
+                                lastLibraryPath, lastLibrarySig, lastJobs = nil, nil, nil
+                                R.sourceAvailable = false
+                                R.sourceReason = "manifest-limit"
+                                return
+                            end
+                            jobs[#jobs + 1] = {
+                                path = folder.path .. "/steamapps/appmanifest_" .. id .. ".acf",
+                                id = numId,
+                            }
                         end
-                        jobs[#jobs + 1] = {
-                            path = folder.path .. "/steamapps/appmanifest_" .. id .. ".acf",
-                            id = numId,
-                        }
                     end
                 end
             end
+            lastLibraryPath, lastLibrarySig, lastJobs = libPath, libSig, jobs
         end
         sourceJob = { jobs = jobs, index = 1, entries = {} }
     end
@@ -2512,31 +2584,49 @@ local function advanceSource(now)
             return
         end
         sourceJob.index = sourceJob.index + 1
-        local text, reason = readBounded(job.path, 65536)
-        if text then
-            local manifest = parseVdf(text)
-            local app = manifest and manifest.AppState
-            local flags = app and tonumber(app.StateFlags)
-            if app and tonumber(app.appid) == job.id and flags and flags == math.floor(flags)
-                and sanitizeTitle(app.name) then
-                if math.floor(flags / 4) % 2 == 1 then
-                    local prior = sourceJob.entries[job.id]
-                    if not prior or app.name < prior.name then
-                        sourceJob.entries[job.id] = {
+        local sig = statSignature(job.path)
+        local cached = manifestEntryCache[job.path]
+        if cached and cached.sig == sig and sig ~= nil then
+            if cached.entry then
+                local prior = sourceJob.entries[job.id]
+                if not prior or cached.entry.name < prior.name then
+                    sourceJob.entries[job.id] = cached.entry
+                end
+            end
+        else
+            local text, reason = readBounded(job.path, 65536)
+            if text then
+                local parsedEntry = nil
+                local manifest = parseVdf(text)
+                local app = manifest and manifest.AppState
+                local flags = app and tonumber(app.StateFlags)
+                if app and tonumber(app.appid) == job.id and flags and flags == math.floor(flags)
+                    and sanitizeTitle(app.name) then
+                    if math.floor(flags / 4) % 2 == 1 then
+                        parsedEntry = {
                             appid = job.id,
                             name = app.name,
                             installed = true,
                             ownership = "unknown",
                             streamable = "unknown",
                         }
+                        local prior = sourceJob.entries[job.id]
+                        if not prior or parsedEntry.name < prior.name then
+                            sourceJob.entries[job.id] = parsedEntry
+                        end
                     end
                 end
+                if sig then
+                    manifestEntryCache[job.path] = { sig = sig, entry = parsedEntry }
+                end
+            elseif reason ~= "missing" then
+                sourceJob = nil
+                R.sourceAvailable = false
+                R.sourceReason = "manifest-unreadable"
+                return
+            else
+                manifestEntryCache[job.path] = nil
             end
-        elseif reason ~= "missing" then
-            sourceJob = nil
-            R.sourceAvailable = false
-            R.sourceReason = "manifest-unreadable"
-            return
         end
     end
 end
@@ -2580,7 +2670,6 @@ end
 publish = function(force)
     local localApps = readLocalAdditionalApps()
     local installedEntries = discoverInstalled() or {}
-    R.localEntries = installedEntries
 
     local appList = sortedList(localApps)
     local titles = computeLocalTitles(localApps, installedEntries)
@@ -2710,9 +2799,12 @@ local function onPeerConnected(_peer)
     publish(true)
 end
 
-local function onConfigLoaded()
-    runProtected("configLoaded", function()
-        evidence("configLoaded tid=" .. threadId())
+local function handleLifecycleEvent(label, isInit)
+    runProtected(label, function()
+        evidence(label .. " tid=" .. threadId())
+        if isInit then
+            R._stockInitializedSeen = true
+        end
         refreshStockLocalConfigCache()
         if backend and type(backend.refreshStockEffective) == "function" then
             backend.refreshStockEffective()
@@ -2720,26 +2812,19 @@ local function onConfigLoaded()
         publish(false)
         if backend and type(backend.stepOpportunistic) == "function" then
             backend.stepOpportunistic(true)
+        end
+        if isInit and backend and type(backend.capabilities) == "function" then
+            R.capabilities = backend.capabilities()
         end
     end)
 end
 
+local function onConfigLoaded()
+    handleLifecycleEvent("configLoaded", false)
+end
+
 local function onInitialized()
-    runProtected("initialized", function()
-        evidence("initialized tid=" .. threadId())
-        R._stockInitializedSeen = true
-        refreshStockLocalConfigCache()
-        if backend and type(backend.refreshStockEffective) == "function" then
-            backend.refreshStockEffective()
-        end
-        publish(false)
-        if backend and type(backend.stepOpportunistic) == "function" then
-            backend.stepOpportunistic(true)
-        end
-        if backend and type(backend.capabilities) == "function" then
-            R.capabilities = backend.capabilities()
-        end
-    end)
+    handleLifecycleEvent("initialized", true)
 end
 
 local function onReload()
@@ -2775,7 +2860,7 @@ else
     backend, reason = createPeerBackend({
         onPeerConnected = onPeerConnected,
         onSnapshot = acceptSnapshot,
-        reconcile = function() publish(true) end,
+        reconcile = function() publish(false) end,
         advanceSource = advanceSource,
     })
     if backend then
