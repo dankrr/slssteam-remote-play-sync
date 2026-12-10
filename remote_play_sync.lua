@@ -253,25 +253,25 @@ struct sls_rps_statx {
 };
 
 int socket(int domain, int type, int protocol);
-int bind(int fd, const struct sls_rps_sockaddr *address, uint32_t length);
+int bind(int fd, const void *address, uint32_t length);
 int listen(int fd, int backlog);
-int accept4(int fd, struct sls_rps_sockaddr *address, uint32_t *length, int flags);
-int connect(int fd, const struct sls_rps_sockaddr *address, uint32_t length);
+int accept4(int fd, void *address, uint32_t *length, int flags);
+int connect(int fd, const void *address, uint32_t length);
 int getsockopt(int fd, int level, int option, void *value, uint32_t *length);
 int setsockopt(int fd, int level, int option, const void *value, uint32_t length);
 int inet_pton(int family, const char *text, void *output);
 ssize_t send(int fd, const void *buffer, size_t length, int flags);
 ssize_t recv(int fd, void *buffer, size_t length, int flags);
-int poll(struct sls_rps_pollfd *descriptors, unsigned long count, int timeout_ms);
+int poll(void *descriptors, unsigned long count, int timeout_ms);
 int open(const char *pathname, int flags, ...);
 ssize_t read(int fd, void *buffer, size_t count);
 ssize_t write(int fd, const void *buffer, size_t count);
 int fchmod(int fd, uint32_t mode);
 int close(int fd);
-int statx(int dirfd, const char *pathname, int flags, unsigned int mask, struct sls_rps_statx *statxbuf);
+int statx(int dirfd, const char *pathname, int flags, unsigned int mask, void *statxbuf);
 uint32_t geteuid(void);
 ssize_t getrandom(void *buffer, size_t length, unsigned int flags);
-int clock_gettime(int clock_id, struct sls_rps_timespec *time);
+int clock_gettime(int clock_id, void *time);
 int gettid(void);
 ]]
         rawset(_G, "__SLS_RPS_FFI_V3", true)
@@ -321,8 +321,9 @@ local function nowMs()
     if not sharedTimespec then
         sharedTimespec = ffi.new("struct sls_rps_timespec[1]")
     end
-    if ffi.C.clock_gettime(CLOCK_BOOTTIME, sharedTimespec) ~= 0 then
-        if ffi.C.clock_gettime(CLOCK_MONOTONIC, sharedTimespec) ~= 0 then return 0 end
+    local ptr = ffi.cast("void *", sharedTimespec)
+    if ffi.C.clock_gettime(CLOCK_BOOTTIME, ptr) ~= 0 then
+        if ffi.C.clock_gettime(CLOCK_MONOTONIC, ptr) ~= 0 then return 0 end
     end
     return tonumber(sharedTimespec[0].tv_sec) * 1000 + math.floor(tonumber(sharedTimespec[0].tv_nsec) / 1000000)
 end
@@ -333,7 +334,7 @@ local function statSignature(path)
         sharedStatx = ffi.new("struct sls_rps_statx[1]")
     end
     local mask = bit.bor(STATX_MTIME, STATX_INO, STATX_SIZE)
-    if ffi.C.statx(AT_FDCWD, path, 0, mask, sharedStatx) ~= 0 then
+    if ffi.C.statx(AT_FDCWD, path, 0, mask, ffi.cast("void *", sharedStatx)) ~= 0 then
         return nil
     end
     return string.format(
@@ -431,7 +432,7 @@ local function loadConfigFile(path, required)
     end
     local stx = ffi.new("struct sls_rps_statx[1]")
     local mask = bit.bor(STATX_TYPE, STATX_MODE, STATX_UID, STATX_SIZE)
-    if ffi.C.statx(fd, "", AT_EMPTY_PATH, mask, stx) ~= 0
+    if ffi.C.statx(fd, "", AT_EMPTY_PATH, mask, ffi.cast("void *", stx)) ~= 0
         or bit.band(stx[0].stx_mask, mask) ~= mask then
         closeFd(fd)
         return nil, "config-statx-failed"
@@ -1395,6 +1396,18 @@ end
 -- Direct Authenticated Nonblocking Peer Backend (Tier 1 & Tier 2 Unified Core)
 -- ============================================================================
 
+local function runProtected(label, fn)
+    local ok, err = xpcall(fn, function(e)
+        if debug and type(debug.traceback) == "function" then
+            return debug.traceback(tostring(e), 2)
+        end
+        return tostring(e)
+    end)
+    if not ok then
+        logWarn("RemotePlaySync " .. label .. " error: " .. tostring(err))
+    end
+end
+
 local function createPeerBackend(options)
     if not ensureLinuxFfi() then return nil, "ffi-unavailable" end
     local settings, settingsErr = resolveSettings()
@@ -1468,6 +1481,8 @@ local function createPeerBackend(options)
     local nextReconcile = 0
     local lastHeartbeat = 0
     local lastOpportunisticStepAt = 0
+    local activateRetryAt = 0
+    local activateBackoffMs = 1000
     local receiveBuffer = ffi.new("uint8_t[65536]")
     local sharedPollFd = ffi.new("struct sls_rps_pollfd[1]")
     local sharedSockErr = ffi.new("int[1]")
@@ -1814,7 +1829,7 @@ local function createPeerBackend(options)
         ffi.C.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, one, ffi.sizeof(one))
         local address = sockaddr(settings.bindHost, settings.bindPort)
         if not address
-            or ffi.C.bind(fd, ffi.cast("struct sls_rps_sockaddr*", address), ffi.sizeof(address[0])) ~= 0
+            or ffi.C.bind(fd, ffi.cast("const void *", address), ffi.sizeof(address[0])) ~= 0
             or ffi.C.listen(fd, 8) ~= 0 then
             closeFd(fd)
             return false
@@ -1840,7 +1855,7 @@ local function createPeerBackend(options)
             sharedPollFd[0].revents = 0
             -- Any socket still in the listen backlog cannot have received ServerHello yet,
             -- so if the client already sent FIN/RST (CLOSE-WAIT), drain and discard immediately.
-            if ffi.C.poll(sharedPollFd, 1, 0) > 0 and bit.band(sharedPollFd[0].revents, deadFlags) ~= 0 then
+            if ffi.C.poll(ffi.cast("void *", sharedPollFd), 1, 0) > 0 and bit.band(sharedPollFd[0].revents, deadFlags) ~= 0 then
                 closeFd(fd)
             else
                 if not connection then
@@ -1864,7 +1879,7 @@ local function createPeerBackend(options)
             retryAt = currentTime + retryDelay
             return
         end
-        local result = ffi.C.connect(fd, ffi.cast("struct sls_rps_sockaddr*", address), ffi.sizeof(address[0]))
+        local result = ffi.C.connect(fd, ffi.cast("const void *", address), ffi.sizeof(address[0]))
         if result == 0 then
             connection = makeConnection(fd, "client", "connecting")
             if not sendHello(connection) then drop("hello") end
@@ -1882,7 +1897,7 @@ local function createPeerBackend(options)
         sharedPollFd[0].fd = conn.fd
         sharedPollFd[0].events = POLLOUT
         sharedPollFd[0].revents = 0
-        if ffi.C.poll(sharedPollFd, 1, 0) <= 0 then return true end
+        if ffi.C.poll(ffi.cast("void *", sharedPollFd), 1, 0) <= 0 then return true end
         sharedSockErr[0] = 0
         sharedSockLen[0] = 4
         if ffi.C.getsockopt(conn.fd, SOL_SOCKET, SO_ERROR, sharedSockErr, sharedSockLen) ~= 0
@@ -2312,17 +2327,24 @@ local function createPeerBackend(options)
 
     function backend.stepOpportunistic(forceStep)
         if stopped then return end
+        local currentTime = nowMs()
         if not socketsReady then
             if not R._stockInitializedSeen and SLS and SLS.steamEngine == nil then
                 return
             end
+            if currentTime < activateRetryAt then
+                return
+            end
             local okAct, actErr = backend.activateSockets()
             if not okAct then
+                activateRetryAt = currentTime + activateBackoffMs
+                activateBackoffMs = math.min(activateBackoffMs * 2, 30000)
                 logWarn("RemotePlaySync stock listener activation failed: " .. tostring(actErr))
                 return
             end
+            activateRetryAt = 0
+            activateBackoffMs = 1000
         end
-        local currentTime = nowMs()
         local busy = (connection and connection.state ~= "established")
             or inboundCandidate ~= nil
             or (pendingSnapshot ~= nil and connection ~= nil and connection.state == "established")
@@ -2372,16 +2394,20 @@ local function createPeerBackend(options)
                 end
             end
         end
-        tickHandle = SLS.onTick(tick, settings.tickMs)
+        tickHandle = SLS.onTick(function()
+            runProtected("onTick", tick)
+        end, settings.tickMs)
         if tickHandle == 0 then
             backend.stop()
             return nil, "tick-registration-failed"
         end
         shutdownHandle = SLS.onShutdown(function(reason)
-            evidence("shutdown tid=" .. threadId() .. " reason=" .. tostring(reason))
-            stoppingFromShutdown = true
-            backend.stop()
-            stoppingFromShutdown = false
+            runProtected("onShutdown", function()
+                evidence("shutdown tid=" .. threadId() .. " reason=" .. tostring(reason))
+                stoppingFromShutdown = true
+                backend.stop()
+                stoppingFromShutdown = false
+            end)
         end)
         if shutdownHandle == 0 then
             backend.stop()
@@ -2782,18 +2808,6 @@ end
 -- ============================================================================
 -- Plugin Startup & Stock/Managed Callback Registration
 -- ============================================================================
-
-local function runProtected(label, fn)
-    local ok, err = xpcall(fn, function(e)
-        if debug and type(debug.traceback) == "function" then
-            return debug.traceback(tostring(e), 2)
-        end
-        return tostring(e)
-    end)
-    if not ok then
-        logWarn("RemotePlaySync " .. label .. " error: " .. tostring(err))
-    end
-end
 
 local function onPeerConnected(_peer)
     publish(true)
