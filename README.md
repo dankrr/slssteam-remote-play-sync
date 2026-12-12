@@ -12,6 +12,8 @@ A Lua plugin that synchronizes SLSsteam game entries between Linux PCs and Steam
 
 Synchronizes library entries, not installed game files or saves.
 
+Local discovery reuses parsed library and manifest metadata between scans. A changed or reappearing manifest is reread, and entries leave the cache when their library jobs disappear. [Maintenance notes and validation](CHANGELOG.md)
+
 ## Requirements
 
 - Linux Steam (64-bit)

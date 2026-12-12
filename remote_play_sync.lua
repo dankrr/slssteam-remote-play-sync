@@ -2388,6 +2388,7 @@ R.active = false
 local backend = nil
 local backendKind = "none"
 local sourceCache, sourceJob, nextScan = nil, nil, 0
+local lastLibraryPath, lastLibrarySig, lastJobs = nil, nil, nil
 
 local function refreshStockLocalConfigCache()
     if not SLS or not SLS.config then return {} end
@@ -2452,6 +2453,54 @@ end
 
 local publish
 
+local AT_FDCWD, STATX_MTIME, STATX_INO = -100, 0x40, 0x100
+-- Keep the scanner layout separate from FFI declarations retained across reloads.
+local sharedStatx
+local function statSignature(path)
+    if not ensureLinuxFfi() or type(path) ~= "string" then return nil end
+    if not sharedStatx then
+        if not pcall(ffi.typeof, "struct sls_rps_scan_statx_timestamp[1]") then
+            ffi.cdef[[
+struct sls_rps_scan_statx_timestamp {
+    int64_t tv_sec;
+    uint32_t tv_nsec;
+    int32_t __reserved;
+};
+struct sls_rps_scan_statx {
+    uint32_t stx_mask;
+    uint32_t stx_blksize;
+    uint64_t stx_attributes;
+    uint32_t stx_nlink;
+    uint32_t stx_uid;
+    uint32_t stx_gid;
+    uint16_t stx_mode;
+    uint16_t __spare0[1];
+    uint64_t stx_ino;
+    uint64_t stx_size;
+    uint64_t stx_blocks;
+    uint64_t stx_attributes_mask;
+    uint8_t  __pad_times[48];
+    struct sls_rps_scan_statx_timestamp stx_mtime;
+    uint8_t  __tail[128];
+};
+        ]]
+        end
+        sharedStatx = ffi.new("struct sls_rps_scan_statx[1]")
+    end
+    local mask = bit.bor(STATX_MTIME, STATX_INO, STATX_SIZE)
+    if ffi.C.statx(AT_FDCWD, path, 0, mask, ffi.cast("struct sls_rps_statx *", sharedStatx)) ~= 0 then
+        if ffi.errno() == 2 then return false end -- ENOENT is cacheable
+        return nil
+    end
+    return string.format(
+        "%s:%s:%s:%s",
+        tostring(sharedStatx[0].stx_ino),
+        tostring(sharedStatx[0].stx_size),
+        tostring(tonumber(sharedStatx[0].stx_mtime.tv_sec)),
+        tostring(tonumber(sharedStatx[0].stx_mtime.tv_nsec))
+    )
+end
+
 local function advanceSource(now)
     if REMOTE_PLAY_SYNC_TEST_MODE and type(REMOTE_PLAY_SYNC_SOURCE) == "function" then return end
     local root = (backend and backend.settings and backend.settings.steamRoot)
@@ -2459,44 +2508,68 @@ local function advanceSource(now)
         or ((os.getenv("HOME") or "") .. "/.local/share/Steam")
     if not sourceJob and now >= nextScan then
         nextScan = now + 5000
-        local text = readBounded(root .. "/steamapps/libraryfolders.vdf", 2 * 1024 * 1024)
-        local value = parseVdf(text)
-        local folders = value and value.libraryfolders
-        if type(folders) ~= "table" then
-            sourceCache = {}
-            R.sourceAvailable = false
-            R.sourceReason = "libraryfolders-unavailable"
-            return
-        end
-        local jobs, folderCount = {}, 0
-        for index, folder in pairs(folders) do
-            if type(index) == "string" and index:match("^%d+$") then
-                folderCount = folderCount + 1
-                if folderCount > 32 or type(folder) ~= "table"
-                    or type(folder.path) ~= "string"
-                    or folder.path:sub(1, 1) ~= "/"
-                    or folder.path:find("%z") then
-                    sourceCache = {}
-                    R.sourceAvailable = false
-                    R.sourceReason = "libraryfolders-unsupported"
-                    return
+        local libPath = root .. "/steamapps/libraryfolders.vdf"
+        local libSig = statSignature(libPath)
+        local jobs = nil
+        if libSig and libSig == lastLibrarySig and libPath == lastLibraryPath and lastJobs and R.sourceAvailable then
+            local anyManifestChanged = false
+            for _, job in ipairs(lastJobs) do
+                local sig = statSignature(job.path)
+                if sig == nil or job.sig ~= sig then
+                    anyManifestChanged = true
+                    break
                 end
-                if type(folder.apps) == "table" then
-                    for id in pairs(folder.apps) do
-                        local numId = type(id) == "string" and id:match("^%d+$") and tonumber(id) or nil
-                        if not numId or not validInteger(numId) or numId > 0xffffffff or #jobs >= MAX_APPS then
-                            sourceCache = {}
-                            R.sourceAvailable = false
-                            R.sourceReason = "manifest-limit"
-                            return
+            end
+            if not anyManifestChanged then
+                return
+            end
+            jobs = lastJobs
+        end
+        if not jobs then
+            local text = readBounded(libPath, 2 * 1024 * 1024)
+            local value = parseVdf(text)
+            local folders = value and value.libraryfolders
+            if type(folders) ~= "table" then
+                sourceCache = {}
+                lastLibraryPath, lastLibrarySig, lastJobs = nil, nil, nil
+                R.sourceAvailable = false
+                R.sourceReason = "libraryfolders-unavailable"
+                return
+            end
+            jobs = {}
+            local folderCount = 0
+            for index, folder in pairs(folders) do
+                if type(index) == "string" and index:match("^%d+$") then
+                    folderCount = folderCount + 1
+                    if folderCount > 32 or type(folder) ~= "table"
+                        or type(folder.path) ~= "string"
+                        or folder.path:sub(1, 1) ~= "/"
+                        or folder.path:find("%z") then
+                        sourceCache = {}
+                        lastLibraryPath, lastLibrarySig, lastJobs = nil, nil, nil
+                        R.sourceAvailable = false
+                        R.sourceReason = "libraryfolders-unsupported"
+                        return
+                    end
+                    if type(folder.apps) == "table" then
+                        for id in pairs(folder.apps) do
+                            local numId = type(id) == "string" and id:match("^%d+$") and tonumber(id) or nil
+                            if not numId or not validInteger(numId) or numId > 0xffffffff or #jobs >= MAX_APPS then
+                                sourceCache = {}
+                                lastLibraryPath, lastLibrarySig, lastJobs = nil, nil, nil
+                                R.sourceAvailable = false
+                                R.sourceReason = "manifest-limit"
+                                return
+                            end
+                            jobs[#jobs + 1] = {
+                                path = folder.path .. "/steamapps/appmanifest_" .. id .. ".acf",
+                                id = numId,
+                            }
                         end
-                        jobs[#jobs + 1] = {
-                            path = folder.path .. "/steamapps/appmanifest_" .. id .. ".acf",
-                            id = numId,
-                        }
                     end
                 end
             end
+            lastLibraryPath, lastLibrarySig, lastJobs = libPath, libSig, jobs
         end
         sourceJob = { jobs = jobs, index = 1, entries = {} }
     end
@@ -2512,31 +2585,34 @@ local function advanceSource(now)
             return
         end
         sourceJob.index = sourceJob.index + 1
-        local text, reason = readBounded(job.path, 65536)
-        if text then
-            local manifest = parseVdf(text)
-            local app = manifest and manifest.AppState
-            local flags = app and tonumber(app.StateFlags)
-            if app and tonumber(app.appid) == job.id and flags and flags == math.floor(flags)
-                and sanitizeTitle(app.name) then
-                if math.floor(flags / 4) % 2 == 1 then
-                    local prior = sourceJob.entries[job.id]
-                    if not prior or app.name < prior.name then
-                        sourceJob.entries[job.id] = {
-                            appid = job.id,
-                            name = app.name,
-                            installed = true,
-                            ownership = "unknown",
-                            streamable = "unknown",
-                        }
-                    end
+        local sig = statSignature(job.path)
+        if sig == nil or sig ~= job.sig then
+            local text, reason = readBounded(job.path, 65536)
+            if not text and reason ~= "missing" then
+                sourceJob = nil
+                R.sourceAvailable = false
+                R.sourceReason = "manifest-unreadable"
+                return
+            end
+            job.sig, job.entry = sig, nil
+            if text then
+                local manifest = parseVdf(text)
+                local app = manifest and manifest.AppState
+                local flags = type(app) == "table" and tonumber(app.StateFlags)
+                if flags and tonumber(app.appid) == job.id and flags == math.floor(flags)
+                    and math.floor(flags / 4) % 2 == 1 and sanitizeTitle(app.name) then
+                    job.entry = {
+                        appid = job.id, name = app.name, installed = true,
+                        ownership = "unknown", streamable = "unknown",
+                    }
                 end
             end
-        elseif reason ~= "missing" then
-            sourceJob = nil
-            R.sourceAvailable = false
-            R.sourceReason = "manifest-unreadable"
-            return
+        end
+        if job.entry then
+            local prior = sourceJob.entries[job.id]
+            if not prior or job.entry.name < prior.name then
+                sourceJob.entries[job.id] = job.entry
+            end
         end
     end
 end
