@@ -217,11 +217,6 @@ struct sls_rps_sockaddr_in {
 };
 struct sls_rps_pollfd { int32_t fd; int16_t events; int16_t revents; };
 struct sls_rps_timespec { long tv_sec; long tv_nsec; };
-struct sls_rps_statx_timestamp {
-    int64_t tv_sec;
-    uint32_t tv_nsec;
-    int32_t __reserved;
-};
 struct sls_rps_statx {
     uint32_t stx_mask;
     uint32_t stx_blksize;
@@ -235,9 +230,7 @@ struct sls_rps_statx {
     uint64_t stx_size;
     uint64_t stx_blocks;
     uint64_t stx_attributes_mask;
-    uint8_t  __pad_times[48];
-    struct sls_rps_statx_timestamp stx_mtime;
-    uint8_t  __tail[128];
+    uint8_t  __tail[192];
 };
 
 int socket(int domain, int type, int protocol);
@@ -319,20 +312,59 @@ end
 local function statSignature(path)
     if not ensureLinuxFfi() or type(path) ~= "string" then return nil end
     if not sharedStatx then
-        sharedStatx = ffi.new("struct sls_rps_statx[1]")
+        -- Stock reload keeps the previous plugin's V3 cdefs. Its config
+        -- statx buffer has an opaque tail and cannot expose stx_mtime.
+        if not pcall(ffi.typeof, "struct sls_rps_file_statx[1]") then
+            ffi.cdef[[
+struct sls_rps_dirent64 {
+    uint64_t ino;
+    int64_t off;
+    uint16_t reclen;
+    uint8_t type;
+    char name[256];
+};
+void *sls_rps_opendir(const char *) __asm__("opendir");
+struct sls_rps_dirent64 *sls_rps_readdir(void *) __asm__("readdir64");
+int sls_rps_closedir(void *) __asm__("closedir");
+struct sls_rps_file_statx_timestamp {
+    int64_t tv_sec;
+    uint32_t tv_nsec;
+    int32_t __reserved;
+};
+struct sls_rps_file_statx {
+    uint32_t stx_mask;
+    uint32_t stx_blksize;
+    uint64_t stx_attributes;
+    uint32_t stx_nlink;
+    uint32_t stx_uid;
+    uint32_t stx_gid;
+    uint16_t stx_mode;
+    uint16_t __spare0[1];
+    uint64_t stx_ino;
+    uint64_t stx_size;
+    uint64_t stx_blocks;
+    uint64_t stx_attributes_mask;
+    uint8_t  __pad_times[48];
+    struct sls_rps_file_statx_timestamp stx_mtime;
+    uint8_t  __tail[128];
+};
+]]
+        end
+        sharedStatx = ffi.new("struct sls_rps_file_statx[1]")
     end
     local mask = bit.bor(STATX_MTIME, STATX_INO, STATX_SIZE)
     if ffi.C.statx(AT_FDCWD, path, 0, mask, ffi.cast("void *", sharedStatx)) ~= 0 then
         if ffi.errno() == 2 then return false end -- ENOENT is cacheable
         return nil
     end
+    local seconds = tonumber(sharedStatx[0].stx_mtime.tv_sec)
+    local nanos = tonumber(sharedStatx[0].stx_mtime.tv_nsec)
     return string.format(
         "%s:%s:%s:%s",
         tostring(sharedStatx[0].stx_ino),
         tostring(sharedStatx[0].stx_size),
-        tostring(tonumber(sharedStatx[0].stx_mtime.tv_sec)),
-        tostring(tonumber(sharedStatx[0].stx_mtime.tv_nsec))
-    )
+        tostring(seconds), tostring(nanos)
+    ), seconds, nanos
 end
 
 local function defaultSteamRoot()
@@ -1972,11 +2004,8 @@ local function createPeerBackend(options)
         return decoded
     end
 
-    local function applyStockAdditionalApps()
-        if not SLS or not SLS.config or type(SLS.config.setAdditionalApps) ~= "function" then
-            return false
-        end
-        local engine = SLS.steamEngine
+    local function getLoggedOnUser()
+        local engine = SLS and SLS.steamEngine
         -- Note: CSteamEngine::getUser(const uint32_t index = 0) loses its C++ default argument
         -- when bound via LuaBridge3 (.addFunction("getUser", &CSteamEngine::getUser)), so index 0
         -- MUST be passed explicitly.
@@ -1992,28 +2021,62 @@ local function createPeerBackend(options)
         if okClient and clientUser and type(clientUser.loggedOn) == "function" then
             okLoggedOn, loggedOn = pcall(function() return clientUser:loggedOn() end)
         end
-        -- Defer modifying AdditionalApps until Steam has logged on so CUser:isSubscribed()
-        -- reflects Valve's populated license map and never touches genuinely owned games.
         if not okUser or not user or not okClient or not clientUser
             or not okLoggedOn or not loggedOn then
+            return nil
+        end
+        return user
+    end
+
+    local function isGenuinelySubscribed(user, appId, packageApps)
+        if packageApps and packageApps[appId] then
+            return false
+        end
+        if not user or type(user.isSubscribed) ~= "function" then
+            return false
+        end
+        local okSub, subscribed = pcall(function() return user:isSubscribed(appId) end)
+        return okSub and subscribed == true
+    end
+
+    local function applyStockAdditionalApps()
+        if not SLS or not SLS.config or type(SLS.config.setAdditionalApps) ~= "function" then
+            return false
+        end
+        -- Defer modifying AdditionalApps until Steam has logged on so CUser:isSubscribed()
+        -- reflects Valve's populated license map and never touches genuinely owned or
+        -- Steam Families shared games (whether from local config or a remote peer).
+        local user = getLoggedOnUser()
+        if not user then
             R._stockPendingApply = true
             return true
         end
+        local localPackageApps = R._stockLocalPackageApps or {}
         local effective = {}
         local localCount = 0
-        for appId in pairs(R._stockLocalConfigApps or {}) do
+        local localProtectedCount = 0
+        for appId in pairs(localPackageApps) do
             effective[appId] = true
             localCount = localCount + 1
         end
-        local protectedCount = 0
+        for appId in pairs(R._stockLocalConfigApps or {}) do
+            if not effective[appId] then
+                if isGenuinelySubscribed(user, appId, localPackageApps) then
+                    localProtectedCount = localProtectedCount + 1
+                else
+                    effective[appId] = true
+                    localCount = localCount + 1
+                end
+            end
+        end
+        local remoteProtectedCount = 0
         local peerCount = 0
         for _, remoteSet in pairs(R.remoteAdditionalApps or {}) do
             peerCount = peerCount + 1
             for appId in pairs(remoteSet) do
                 if not effective[appId] then
-                    local okSub, subscribed = pcall(function() return user:isSubscribed(appId) end)
-                    if okSub and subscribed == true then
-                        protectedCount = protectedCount + 1
+                    if isGenuinelySubscribed(user, appId, localPackageApps) then
+                        remoteProtectedCount = remoteProtectedCount + 1
                     else
                         effective[appId] = true
                     end
@@ -2023,6 +2086,9 @@ local function createPeerBackend(options)
         if peerCount > 0 then
             R._stockHadRemoteSync = true
         end
+        local protectedCount = localProtectedCount + remoteProtectedCount
+        R.localOwnershipProtectedCount = localProtectedCount
+        R.remoteOwnershipProtectedCount = remoteProtectedCount
         R.ownershipProtectedCount = protectedCount
         local effectiveList = sortedList(effective)
         local key = table.concat(effectiveList, ",")
@@ -2035,10 +2101,10 @@ local function createPeerBackend(options)
                 return false
             end
             R._stockAppliedEffectiveKey = key
-            if R._stockHadRemoteSync then
+            if R._stockHadRemoteSync or localProtectedCount > 0 then
                 logInfo(string.format(
-                    "RemotePlaySync applied library state (local=%d, remote_peers=%d, effective=%d, protected_owned=%d)",
-                    localCount, peerCount, #effectiveList, protectedCount
+                    "RemotePlaySync applied library state (local=%d, remote_peers=%d, effective=%d, protected_owned=%d, protected_local=%d, protected_remote=%d)",
+                    localCount, peerCount, #effectiveList, protectedCount, localProtectedCount, remoteProtectedCount
                 ))
             end
         end
@@ -2230,12 +2296,18 @@ local function createPeerBackend(options)
             applyStockAdditionalApps()
         end
 
+        -- A live peer can keep an unchanged snapshot indefinitely. The
+        -- established connection has its own authenticated receive timeout.
         local remote = R.remoteLibraries[peerId]
-        if remote and remote.deviceAvailable and currentTime - remote.observedAt > IDLE_TIMEOUT_MS then
+        if remote and remote.deviceAvailable and (not connection or connection.state ~= "established")
+            and currentTime - remote.observedAt > IDLE_TIMEOUT_MS then
             remote.deviceAvailable = false
         end
 
         if currentTime >= nextReconcile then
+            if not managed then
+                applyStockAdditionalApps()
+            end
             options.reconcile()
             nextReconcile = currentTime + RECONCILE_INTERVAL_MS
         end
@@ -2429,6 +2501,7 @@ end
 
 R.generation = R.generation or 0
 R.localApps = R.localApps or {}
+R.localEntries = R.localEntries or {}
 R.tombstones = R.tombstones or {}
 R.tombstoneOrder = R.tombstoneOrder or {}
 R.remoteLibraries = R.remoteLibraries or {}
@@ -2444,6 +2517,8 @@ R.authFailures = R.authFailures or 0
 R.framesRejected = R.framesRejected or 0
 R.halfOpenReplacements = R.halfOpenReplacements or 0
 R.ownershipProtectedCount = R.ownershipProtectedCount or 0
+R.localOwnershipProtectedCount = R.localOwnershipProtectedCount or 0
+R.remoteOwnershipProtectedCount = R.remoteOwnershipProtectedCount or 0
 R.lastPublishSucceeded = R.lastPublishSucceeded or false
 R.active = false
 
@@ -2452,8 +2527,41 @@ local backendKind = "none"
 local sourceCache, sourceJob, nextScan = nil, nil, 0
 local lastLibraryPath, lastLibrarySig, lastJobs = nil, nil, nil
 
+local function getLoggedOnSteamUser()
+    local engine = SLS and SLS.steamEngine
+    if not engine or type(engine.getUser) ~= "function" then return nil end
+    local okUser, user = pcall(function() return engine:getUser(0) end)
+    if not okUser or not user or type(user.getClientUser) ~= "function" then return nil end
+    local okClient, clientUser = pcall(function() return user:getClientUser() end)
+    if not okClient or not clientUser or type(clientUser.loggedOn) ~= "function" then return nil end
+    local okLogged, loggedOn = pcall(function() return clientUser:loggedOn() end)
+    if not okLogged or loggedOn ~= true then return nil end
+    return user
+end
+
+local function isUserGenuinelySubscribed(user, appId, packageApps)
+    if packageApps and packageApps[appId] then
+        return false
+    end
+    if not user or type(user.isSubscribed) ~= "function" then
+        return false
+    end
+    local okSub, subscribed = pcall(function() return user:isSubscribed(appId) end)
+    return okSub and subscribed == true
+end
+
 local function refreshStockLocalConfigCache()
     if not SLS or not SLS.config then return {} end
+    if type(SLS.config.getIntList) == "function" then
+        local okPkg, pkgList = pcall(function() return SLS.config:getIntList("AdditionalPackageApps") end)
+        if okPkg and type(pkgList) == "table" then
+            R._stockLocalPackageApps = normalizedSet(pkgList)
+        else
+            R._stockLocalPackageApps = R._stockLocalPackageApps or {}
+        end
+    else
+        R._stockLocalPackageApps = {}
+    end
     if not detectManagedApis() and type(SLS.config.getIntList) == "function" then
         local okList, list = pcall(function() return SLS.config:getIntList("AdditionalApps") end)
         if okList and type(list) == "table" then
@@ -2473,16 +2581,33 @@ local function refreshStockLocalConfigCache()
 end
 
 local function readLocalAdditionalApps()
+    local rawApps
     if detectManagedApis() then
         if SLS and SLS.config and type(SLS.config.getAdditionalApps) == "function" then
-            return normalizedSet(SLS.config:getAdditionalApps())
+            rawApps = normalizedSet(SLS.config:getAdditionalApps())
+        else
+            rawApps = {}
         end
-        return {}
+    else
+        if R._stockLocalConfigApps == nil then
+            refreshStockLocalConfigCache()
+        end
+        rawApps = R._stockLocalConfigApps or {}
     end
-    if R._stockLocalConfigApps == nil then
-        return refreshStockLocalConfigCache()
+    local packageApps = R._stockLocalPackageApps or {}
+    local user = getLoggedOnSteamUser()
+    local filtered = {}
+    for appId in pairs(packageApps) do
+        filtered[appId] = true
     end
-    return R._stockLocalConfigApps
+    for appId in pairs(rawApps) do
+        if not filtered[appId] then
+            if not (user and isUserGenuinelySubscribed(user, appId, packageApps)) then
+                filtered[appId] = true
+            end
+        end
+    end
+    return filtered
 end
 
 local function recordTombstone(appId, removedGeneration)
@@ -2515,16 +2640,73 @@ end
 
 local publish
 
+-- Steam can mark a zero-byte, zero-depot placeholder fully installed.
+-- Older manifests without size information still use the state bit.
+local function emptyInstall(app)
+    return tonumber(app.SizeOnDisk) == 0
+        and tonumber(app.BytesToDownload or 0) == 0
+        and tonumber(app.BytesDownloaded or 0) == 0
+        and (app.InstalledDepots == nil
+            or (type(app.InstalledDepots) == "table" and not next(app.InstalledDepots)))
+end
+
+-- Steam may not flush a new install to libraryfolders.vdf until exit.
+-- Only enumerate changed directories in the existing scan. Keep indexed
+-- jobs intact and ignore unlisted files older than the authoritative index.
+local function refreshDirectories(jobs, seconds, nanos)
+    if not seconds then return false end
+    local changed = false
+    for path, dir in pairs(jobs.dirs) do
+        local sig = statSignature(path)
+        if sig ~= dir.sig then
+            local handle = sig and ffi.C.sls_rps_opendir(path)
+            if handle then
+                local extra = {}
+                for _ = 1, MAX_APPS + 1024 do
+                    local entry = ffi.C.sls_rps_readdir(handle)
+                    if entry == nil then break end
+                    local name = ffi.string(entry.name)
+                    local id = tonumber(name:match("^appmanifest_([1-9]%d*)%.acf$"))
+                    if id and id <= 0xffffffff and not dir.indexed[id]
+                        and (entry.type == 8 or entry.type == 0) then
+                        local file = path .. "/" .. name
+                        local _, sec, ns = statSignature(file)
+                        if sec and (sec > seconds or (sec == seconds and ns > nanos)) then
+                            extra[id] = dir.extra[id] or {id = id, path = file}
+                        end
+                    end
+                end
+                ffi.C.sls_rps_closedir(handle)
+                dir.extra, dir.sig = extra, sig
+                changed = true
+            elseif sig == false then
+                dir.extra, dir.sig = {}, sig
+                changed = true
+            end
+        end
+    end
+    if changed then
+        for i = #jobs, jobs.base + 1, -1 do jobs[i] = nil end
+        for _, dir in pairs(jobs.dirs) do
+            for _, job in pairs(dir.extra) do
+                if #jobs >= MAX_APPS then return true end
+                jobs[#jobs + 1] = job
+            end
+        end
+    end
+    return changed
+end
+
 local function advanceSource(now)
     if REMOTE_PLAY_SYNC_TEST_MODE and type(REMOTE_PLAY_SYNC_SOURCE) == "function" then return end
     local root = (backend and backend.settings and backend.settings.steamRoot) or defaultSteamRoot()
     if not sourceJob and now >= nextScan then
         nextScan = now + 5000
         local libPath = root .. "/steamapps/libraryfolders.vdf"
-        local libSig = statSignature(libPath)
+        local libSig, seconds, nanos = statSignature(libPath)
         local jobs = nil
         if libSig and libSig == lastLibrarySig and libPath == lastLibraryPath and lastJobs and R.sourceAvailable then
-            local anyManifestChanged = false
+            local anyManifestChanged = refreshDirectories(lastJobs, seconds, nanos)
             for _, job in ipairs(lastJobs) do
                 local sig = statSignature(job.path)
                 if sig == nil or job.sig ~= sig then
@@ -2548,7 +2730,7 @@ local function advanceSource(now)
                 R.sourceReason = "libraryfolders-unavailable"
                 return
             end
-            jobs = {}
+            jobs = {dirs = {}}
             local folderCount = 0
             for index, folder in pairs(folders) do
                 if type(index) == "string" and index:match("^%d+$") then
@@ -2563,6 +2745,8 @@ local function advanceSource(now)
                         R.sourceReason = "libraryfolders-unsupported"
                         return
                     end
+                    local path = folder.path .. "/steamapps"
+                    jobs.dirs[path] = jobs.dirs[path] or {indexed = {}, extra = {}}
                     if type(folder.apps) == "table" then
                         for id in pairs(folder.apps) do
                             local numId = type(id) == "string" and id:match("^%d+$") and tonumber(id) or nil
@@ -2573,14 +2757,17 @@ local function advanceSource(now)
                                 R.sourceReason = "manifest-limit"
                                 return
                             end
+                            jobs.dirs[path].indexed[numId] = true
                             jobs[#jobs + 1] = {
-                                path = folder.path .. "/steamapps/appmanifest_" .. id .. ".acf",
+                                path = path .. "/appmanifest_" .. id .. ".acf",
                                 id = numId,
                             }
                         end
                     end
                 end
             end
+            jobs.base = #jobs
+            refreshDirectories(jobs, seconds, nanos)
             lastLibraryPath, lastLibrarySig, lastJobs = libPath, libSig, jobs
         end
         sourceJob = { jobs = jobs, index = 1, entries = {} }
@@ -2612,7 +2799,7 @@ local function advanceSource(now)
                 local app = manifest and manifest.AppState
                 local flags = type(app) == "table" and tonumber(app.StateFlags)
                 if flags and tonumber(app.appid) == job.id and flags == math.floor(flags)
-                    and math.floor(flags / 4) % 2 == 1 and sanitizeTitle(app.name) then
+                    and math.floor(flags / 4) % 2 == 1 and not emptyInstall(app) and sanitizeTitle(app.name) then
                     job.entry = {
                         appid = job.id, name = app.name, installed = true,
                         ownership = "unknown", streamable = "unknown",
@@ -2668,10 +2855,35 @@ end
 publish = function(force)
     local localApps = readLocalAdditionalApps()
     local installedEntries = discoverInstalled() or {}
+    local user = getLoggedOnSteamUser()
+    local packageApps = R._stockLocalPackageApps or {}
+    local classifiedEntries = {}
+    for appId, entry in pairs(installedEntries) do
+        if type(entry) == "table" then
+            local ownership = entry.ownership or "unknown"
+            if user then
+                if isUserGenuinelySubscribed(user, appId, packageApps) then
+                    ownership = "subscribed"
+                elseif localApps[appId] or packageApps[appId] then
+                    ownership = "additional"
+                end
+            elseif localApps[appId] or packageApps[appId] then
+                ownership = "additional"
+            end
+            classifiedEntries[appId] = {
+                appid = entry.appid or appId,
+                name = entry.name,
+                installed = entry.installed,
+                ownership = ownership,
+                streamable = entry.streamable or "unknown",
+            }
+        end
+    end
+    R.localEntries = classifiedEntries
 
     local appList = sortedList(localApps)
-    local titles = computeLocalTitles(localApps, installedEntries)
-    local key = computeLocalStateKey(appList, titles, installedEntries)
+    local titles = computeLocalTitles(localApps, classifiedEntries)
+    local key = computeLocalStateKey(appList, titles, classifiedEntries)
     if not force and key == R.localKey and R.lastPublishSucceeded then
         return true
     end
@@ -2698,7 +2910,7 @@ publish = function(force)
     if backendKind == "test" then
         ok = backend.publish(R.generation, appList, force)
     else
-        ok = backend.publish(R.generation, appList, titles, R.tombstones, installedEntries, force)
+        ok = backend.publish(R.generation, appList, titles, R.tombstones, classifiedEntries, force)
     end
     R.lastPublishSucceeded = ok
     if ok then

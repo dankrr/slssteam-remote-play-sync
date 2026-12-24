@@ -53,17 +53,22 @@ local function createStockPeer(opts)
         warn = function(msg) warnings[#warnings + 1] = tostring(msg) end,
     }
     local localApps = opts.localApps or { 440 }
+    local localPackageApps = opts.localPackageApps or {}
+    local subscribedMap = opts.subscribedApps or { [620] = true }
     local effectiveList = nil
     local callbacks = {}
-    local loggedOn = true
+    local loggedOn = (opts.loggedOn == nil) and true or opts.loggedOn
     local clientUser = { loggedOn = function() return loggedOn end }
     local userObj = {
         getClientUser = function() return clientUser end,
-        isSubscribed = function(_, appId) return appId == 620 end,
+        isSubscribed = function(_, appId) return subscribedMap[appId] == true end,
     }
     env.SLS = {
         config = {
             getIntList = function(_, key)
+                if key == "AdditionalPackageApps" then
+                    return localPackageApps
+                end
                 assert(key == "AdditionalApps")
                 return localApps
             end,
@@ -84,6 +89,9 @@ local function createStockPeer(opts)
             callbacks[name][#callbacks[name] + 1] = cb
         end,
     }
+    if opts.source then
+        env.REMOTE_PLAY_SYNC_SOURCE = opts.source
+    end
     local chunk = assert(loadfile(pluginPath))
     setfenv(chunk, env)
     chunk()
@@ -96,6 +104,9 @@ local function createStockPeer(opts)
         R = env.RemotePlaySync,
         warnings = warnings,
         callbacks = callbacks,
+        subscribedMap = subscribedMap,
+        getEffective = function() return effectiveList end,
+        setLoggedOn = function(v) loggedOn = v end,
         fire = function(name)
             for _, cb in ipairs(callbacks[name] or {}) do cb() end
         end,
@@ -274,6 +285,8 @@ local function testIdleReconcileAndContract()
     assert(type(a.R.snapshotsApplied) == "number" and a.R.snapshotsApplied >= 1, "missing snapshotsApplied")
 
     -- Trigger reconcile directly via backend upvalue or 5.1s tick window
+    -- A quiet library can be older than the idle timeout on a live connection.
+    lib.observedAt = lib.observedAt - 301000
     local basePublished = a.R.snapshotsPublished
     -- Advance > 5.05s while pumping packets so reconcile timer fires once
     for _ = 1, 105 do
@@ -281,6 +294,7 @@ local function testIdleReconcileAndContract()
         a.R.test.onPacket()
         b.R.test.onPacket()
     end
+    assert(lib.deviceAvailable, "live peer marked unavailable because its snapshot was unchanged")
     local deltaPublished = a.R.snapshotsPublished - basePublished
     a.stop()
     b.stop()
@@ -315,13 +329,118 @@ local function testNoSensitiveHmacCacheAndReload()
     print("REGRESSION_NO_HMAC_CACHE_AND_RELOAD: PASS")
 end
 
+-- Stock Lua hot reload retains the old V3 declaration with an opaque tail.
+local function testLegacyScannerReload()
+    local path = tmpDir .. "/steamapps"
+    assert(ffi.C.mkdir(path, 448) == 0)
+    writeFile(path .. "/libraryfolders.vdf", '"libraryfolders" {}')
+    assert(runSubprocess(string.format([[
+local ffi = require("ffi")
+ffi.cdef[=[
+struct sls_rps_statx { uint8_t opaque[256]; };
+int statx(int, const char *, int, unsigned int, struct sls_rps_statx *);
+]=]
+__SLS_RPS_FFI_V3 = true
+REMOTE_PLAY_SYNC_TEST_MODE = true
+REMOTE_PLAY_SYNC_TEST_BACKEND = {
+    settings = {steamRoot = %q},
+    capabilities = function() return {available=false} end,
+    publish = function() return true end,
+}
+dofile(%q)
+RemotePlaySync.test.advanceSource(0)
+assert(RemotePlaySync.sourceAvailable)
+]], tmpDir, pluginPath)))
+    print("REGRESSION_LEGACY_SCANNER_RELOAD: PASS")
+end
+
+-- Symmetric local + remote ownership protection, AdditionalPackageApps preservation,
+-- and localEntries ownership classification.
+local function testSymmetricOwnershipAndPackageApps()
+    local pA, pB = allocPort(), allocPort()
+    -- Local AdditionalApps has:
+    --   394360 (owned Steam game, isSubscribed == true)
+    --   270880 (Steam Families shared game, isSubscribed == true)
+    --   851850 (unowned AdditionalApps entry, isSubscribed == false)
+    -- Local AdditionalPackageApps has:
+    --   268910 (Hollow package-0 app; even if isSubscribed mock returned true, package apps must NOT be filtered)
+    local peer = createStockPeer({
+        config = {
+            MODE = "auto", DEVICE_ID = DESKTOP_ID, PEER_ID = DECK_ID,
+            BIND_HOST = "127.0.0.1", BIND_PORT = pA,
+            PEER_HOST = "127.0.0.1", PEER_PORT = pB,
+            PSK_HEX = PSK_HEX, TICK_MS = 10,
+        },
+        localApps = { 394360, 270880, 851850 },
+        localPackageApps = { 268910 },
+        subscribedApps = { [394360] = true, [270880] = true, [281990] = true, [268910] = true },
+        source = function()
+            return {
+                [394360] = { appid = 394360, name = "Hearts of Iron IV", installed = true, ownership = "unknown", streamable = "unknown" },
+                [270880] = { appid = 270880, name = "American Truck Simulator", installed = true, ownership = "unknown", streamable = "unknown" },
+                [268910] = { appid = 268910, name = "Cuphead", installed = true, ownership = "unknown", streamable = "unknown" },
+            }, "ready"
+        end,
+    })
+    peer.fire("SLSsteam::initialized")
+    -- Local owned (394360) and Steam Families (270880) must be excluded from effective AND published localApps;
+    -- AdditionalPackageApps (268910) and unowned (851850) must remain.
+    local eff = peer.getEffective()
+    assert(eff ~= nil, "expected setAdditionalApps to protect local subscribed entries even before remote sync")
+    assert(table.concat(eff, ",") == "268910,851850", "unexpected local effective list: " .. table.concat(eff, ","))
+    assert(peer.R.localOwnershipProtectedCount == 2, "expected 2 local protected apps")
+    assert(peer.R.remoteOwnershipProtectedCount == 0)
+    assert(peer.R.ownershipProtectedCount == 2)
+    assert(peer.R.localApps[394360] == nil and peer.R.localApps[270880] == nil,
+        "owned/family local apps must not be published in additionalAppIds")
+    assert(peer.R.localApps[268910] == true and peer.R.localApps[851850] == true,
+        "AdditionalPackageApps and unowned AdditionalApps must be published")
+    -- Verify R.localEntries ownership metadata
+    assert(peer.R.localEntries[394360] and peer.R.localEntries[394360].ownership == "subscribed")
+    assert(peer.R.localEntries[270880] and peer.R.localEntries[270880].ownership == "subscribed")
+    assert(peer.R.localEntries[268910] and peer.R.localEntries[268910].ownership == "additional")
+
+    -- Remote snapshot with a Steam Families app (281990) and an unowned app (598980)
+    local okApply = peer.R.test.acceptSnapshot({
+        origin = DECK_ID,
+        session = 100,
+        generation = 1,
+        appIds = { 281990, 598980 },
+        titles = {},
+        tombstones = {},
+        installedIds = {},
+        entries = {},
+    })
+    assert(okApply, "remote snapshot apply failed")
+    eff = peer.getEffective()
+    assert(table.concat(eff, ",") == "268910,598980,851850",
+        "expected symmetric protection across local+remote: " .. table.concat(eff, ","))
+    assert(peer.R.localOwnershipProtectedCount == 2)
+    assert(peer.R.remoteOwnershipProtectedCount == 1)
+    assert(peer.R.ownershipProtectedCount == 3)
+
+    -- Mid-session purchase / new Steam Families grant for 851850: refresh must protect it
+    peer.subscribedMap[851850] = true
+    peer.R.test.backend.refreshStockEffective()
+    peer.R.test.publish(false)
+    eff = peer.getEffective()
+    assert(table.concat(eff, ",") == "268910,598980",
+        "mid-session subscription must protect local app: " .. table.concat(eff, ","))
+    assert(peer.R.localOwnershipProtectedCount == 3)
+    assert(peer.R.localApps[851850] == nil, "newly subscribed app must be dropped from published additionalAppIds")
+    peer.stop()
+    print("REGRESSION_SYMMETRIC_OWNERSHIP_AND_PACKAGE_APPS: PASS")
+end
+
 local failures = 0
 for _, item in ipairs({
+    { "REGRESSION_LEGACY_SCANNER_RELOAD", testLegacyScannerReload },
     { "REGRESSION_FFI_COEXISTENCE", testFfiCoexistence },
     { "REGRESSION_OFFLINE_THROTTLE", testOfflineThrottle },
     { "REGRESSION_LISTEN_FAILED_THROTTLE", testListenFailedThrottle },
     { "REGRESSION_IDLE_RECONCILE_AND_CONTRACT", testIdleReconcileAndContract },
     { "REGRESSION_NO_HMAC_CACHE_AND_RELOAD", testNoSensitiveHmacCacheAndReload },
+    { "REGRESSION_SYMMETRIC_OWNERSHIP_AND_PACKAGE_APPS", testSymmetricOwnershipAndPackageApps },
 }) do
     local ok, err = pcall(item[2])
     if not ok then
